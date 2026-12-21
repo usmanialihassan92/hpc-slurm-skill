@@ -38,7 +38,10 @@ agent › ✔ connected to arrhenius as <you>
 </table>
 
 Open the session, log in, and **keep the window open**. The agent's commands use this connection.<br>
-💡 Run `watch -n 60 'squeue --me'` in that window to follow the agent's jobs live.
+💡 Run `watch -n 60 'squeue --me'` in that window to follow the agent's jobs live:
+
+<img src="docs/images/putty-4-watch-squeue.png" alt="PuTTY window showing watch squeue with running and pending jobs" width="720">
+
 Full guide: [PuTTY](docs/putty-setup.md) · [macOS / Linux (OpenSSH)](docs/openssh-setup.md)
 
 ### 2 · Install

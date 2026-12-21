@@ -65,6 +65,8 @@ Instead of leaving the PuTTY window at an idle prompt, let it show your jobs, re
 watch -n 60 'squeue --me -o "%.10i %.30j %.9T %.10M %.10l %.20R"'
 ```
 
+![PuTTY window running watch squeue: running and pending jobs, refreshed every 60 s](images/putty-4-watch-squeue.png)
+
 - **Shows what the agent is doing:** the jobs it submits appear here by name, with state, run time, time
   limit and reason for waiting (like the agent's `hpc queue`, with names cut to 30 characters to fit
   an 80-column window).
