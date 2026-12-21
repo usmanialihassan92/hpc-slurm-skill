@@ -1,0 +1,480 @@
+#!/usr/bin/env bash
+# hpc - run commands, copy files, sync code and watch jobs on a Slurm cluster,
+# over a shared PuTTY session (plink/pscp, Windows) or an OpenSSH ControlMaster
+# connection (macOS/Linux). Settings come from plain KEY=value files that this
+# script parses itself (they are never sourced or executed).
+#
+#   per user, per cluster : ~/.config/hpc-skill/<cluster>.env
+#   per user, defaults    : ~/.config/hpc-skill/config.env   (HPC_DEFAULT_CLUSTER=...)
+#   per project           : .hpc.env in the project or any parent folder
+#
+# Run `hpc help` for the commands.
+set -uo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
+
+HPC_VERSION=0.1.0
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SKILL_DIR=$(dirname "$SCRIPT_DIR")
+CONF_DIR=${HPC_SKILL_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/hpc-skill}
+TMP_BASE=${TMPDIR:-${TEMP:-/tmp}}
+ENV_CLUSTER=${HPC_CLUSTER:-}      # HPC_CLUSTER from the environment beats the project file
+
+die()  { printf 'hpc: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'hpc: %s\n' "$*" >&2; }
+squote() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "$s"; }
+
+usage() {
+  cat <<'EOF'
+Usage: hpc [-c CLUSTER] COMMAND [ARGS]
+
+Settings
+  clusters                      list configured clusters (* = selected one)
+  config                        print the settings in use and where they came from
+  save CLUSTER KEY=VALUE...     create or update ~/.config/hpc-skill/CLUSTER.env
+  save --project KEY=VALUE...   create or update ./.hpc.env (HPC_CLUSTER, HPC_PROJECT, HPC_BRANCH)
+  save --default CLUSTER        make CLUSTER the default
+
+Connection
+  check                         test the connection (prints the login node name)
+  run 'CMD'                     run CMD on the login node; local stdin is passed to CMD
+  run < script.sh               run a local bash script on the login node
+  put [-r] LOCAL REMOTE         upload (REMOTE relative = relative to the project folder)
+  get [-r] REMOTE LOCAL         download (a single file is written to LOCAL.part, then moved)
+
+Work
+  discover                      read-only scan of the cluster for `setup` (accounts, partitions, GPUs, storage, modules)
+  queue                         your jobs: id, name, state, elapsed, limit, node/reason
+  watch NAME|ID[,ID..] [SECS]   wait until those jobs left the queue (survives connection drops)
+  sync [BRANCH]                 send the committed code of the local git repo to the project folder (git bundle)
+  render TEMPLATE [OUT]         fill a job template with the settings (templates/ of the skill, or a path)
+
+Remote commands get HPC_WORK_ROOT and HPC_PROJ_DIR exported, so 'cd $HPC_PROJ_DIR && ...'
+works (use single quotes locally so $ is expanded on the cluster).
+EOF
+}
+
+# ---------------------------------------------------------------- settings files
+# Parse KEY=value lines without executing anything. Only HPC_* keys are accepted.
+load_env_file() {
+  local file=$1 line key val
+  [[ -r $file ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?(HPC_[A-Z0-9_]+)=(.*)$ ]] || { warn "ignored line in $file: $line"; continue; }
+    key=${BASH_REMATCH[2]}; val=${BASH_REMATCH[3]}
+    if [[ $val =~ ^\"([^\"]*)\"([[:space:]]+#.*)?[[:space:]]*$ ]]; then val=${BASH_REMATCH[1]}
+    elif [[ $val =~ ^\'([^\']*)\'([[:space:]]+#.*)?[[:space:]]*$ ]]; then val=${BASH_REMATCH[1]}
+    else val=${val%%[[:space:]]#*}; val=${val%"${val##*[![:space:]]}"}
+    fi
+    printf -v "$key" '%s' "$val"
+    SOURCES[$key]=$file
+  done < "$file"
+}
+
+# Write or update KEY="value" lines in a file.
+save_kv() {
+  local file=$1; shift
+  local kv key val tmp q
+  mkdir -p "$(dirname "$file")" || die "cannot create $(dirname "$file")"
+  if [[ ! -f $file ]]; then
+    printf '# hpc-skill settings. Written by `hpc save`; safe to edit by hand. No passwords here.\n' > "$file"
+  fi
+  for kv in "$@"; do
+    [[ $kv =~ ^(HPC_[A-Z0-9_]+)=(.*)$ ]] || die "not KEY=VALUE with an HPC_ key: $kv"
+    key=${BASH_REMATCH[1]}; val=${BASH_REMATCH[2]}
+    [[ $val == *$'\n'* ]] && die "$key: value must be one line"
+    if [[ $val != *\"* ]]; then q="\"$val\""
+    elif [[ $val != *\'* ]]; then q="'$val'"
+    else die "$key: value cannot contain both ' and \""; fi
+    tmp=$(mktemp "$TMP_BASE/hpc-save.XXXXXX")
+    awk -v k="$key" -v line="$key=$q" '
+      BEGIN { done = 0 }
+      $0 ~ "^[[:space:]]*(export[[:space:]]+)?" k "=" { if (!done) print line; done = 1; next }
+      { print }
+      END { if (!done) print line }' "$file" > "$tmp" && mv "$tmp" "$file"
+  done
+  echo "saved: $file"
+}
+
+find_project_file() {
+  local d=$PWD
+  while :; do
+    [[ -f $d/.hpc.env ]] && { printf '%s\n' "$d/.hpc.env"; return 0; }
+    [[ $d == / || -z $d ]] && return 1
+    d=$(dirname "$d")
+  done
+}
+
+list_clusters() {
+  local f
+  for f in "$CONF_DIR"/*.env; do
+    [[ -e $f ]] || continue
+    f=${f##*/}; f=${f%.env}
+    [[ $f == config ]] && continue
+    printf '%s\n' "$f"
+  done
+}
+
+declare -A SOURCES=()
+CLUSTER_FLAG=""
+PROJECT_FILE=""
+
+resolve() {
+  # project file first: it may name the cluster
+  PROJECT_FILE=$(find_project_file) && load_env_file "$PROJECT_FILE"
+  load_env_file "$CONF_DIR/config.env" || true
+  CLUSTER=${CLUSTER_FLAG:-${ENV_CLUSTER:-${HPC_CLUSTER:-${HPC_DEFAULT_CLUSTER:-}}}}
+  if [[ -z $CLUSTER ]]; then
+    local all; all=$(list_clusters)
+    if [[ $(printf '%s' "$all" | grep -c .) -eq 1 ]]; then CLUSTER=$all; fi
+  fi
+}
+
+require_cluster() {
+  [[ -n ${CLUSTER:-} ]] || {
+    local all; all=$(list_clusters | tr '\n' ' ')
+    if [[ -z $all ]]; then die "no cluster configured yet: run the skill's setup (or: hpc save NAME HPC_BACKEND=putty HPC_TARGET=...)"
+    else die "several clusters configured ($all): pass -c NAME, set HPC_CLUSTER in .hpc.env, or: hpc save --default NAME"; fi
+  }
+  load_env_file "$CONF_DIR/$CLUSTER.env" || die "no settings for cluster '$CLUSTER' ($CONF_DIR/$CLUSTER.env): run setup"
+  # the project file wins over the cluster file for project keys; reload it
+  [[ -n $PROJECT_FILE ]] && load_env_file "$PROJECT_FILE"
+  HPC_BACKEND=${HPC_BACKEND:-putty}
+  HPC_TARGET=${HPC_TARGET:-$CLUSTER}
+  HPC_BRANCH=${HPC_BRANCH:-main}
+  HPC_WORK_ROOT=${HPC_WORK_ROOT:-}
+  HPC_PROJECT=${HPC_PROJECT:-}
+  if [[ -n $HPC_WORK_ROOT && -n $HPC_PROJECT ]]; then HPC_PROJ_DIR=$HPC_WORK_ROOT/$HPC_PROJECT; else HPC_PROJ_DIR=${HPC_PROJ_DIR:-}; fi
+}
+
+# ---------------------------------------------------------------- transport
+find_tool() { # name, windows default path
+  local v
+  v=$(command -v "$1" 2>/dev/null) && { printf '%s\n' "$v"; return; }
+  v=$(command -v "$1.exe" 2>/dev/null) && { printf '%s\n' "$v"; return; }
+  [[ -x $2 ]] && { printf '%s\n' "$2"; return; }
+  return 1
+}
+
+setup_transport() {
+  case $HPC_BACKEND in
+    putty)
+      PLINK=${HPC_PLINK:-$(find_tool plink "/c/Program Files/PuTTY/plink.exe")} || die "plink not found (install PuTTY or set HPC_PLINK)"
+      PSCP=${HPC_PSCP:-$(find_tool pscp "/c/Program Files/PuTTY/pscp.exe")} || die "pscp not found (install PuTTY or set HPC_PSCP)"
+      # stop Git Bash from rewriting remote /paths; local paths are converted by lpath()
+      export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+      ;;
+    openssh)
+      SSH=${HPC_SSH:-ssh}; SCP=${HPC_SCP:-scp}
+      SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=20)
+      ;;
+    *) die "HPC_BACKEND must be putty or openssh (got '$HPC_BACKEND')" ;;
+  esac
+}
+
+lpath() { # local path for the copy tool
+  if [[ $HPC_BACKEND == putty ]] && command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s\n' "$1"; fi
+}
+
+rpath() { # remote path: relative -> inside the project folder (or work root)
+  case $1 in
+    /*|~*) printf '%s\n' "$1" ;;
+    *) local base=${HPC_PROJ_DIR:-$HPC_WORK_ROOT}
+       [[ -n $base ]] || die "relative remote path '$1' but no HPC_WORK_ROOT/HPC_PROJECT set"
+       printf '%s\n' "$base/$1" ;;
+  esac
+}
+
+remote_prefix() {
+  printf 'export HPC_WORK_ROOT=%s HPC_PROJ_DIR=%s; ' "$(squote "$HPC_WORK_ROOT")" "$(squote "$HPC_PROJ_DIR")"
+}
+
+auth_hint() {
+  local errf=$1
+  if grep -qE 'Cannot answer interactive prompts|Permission denied|Host key verification failed|Connection timed out|Could not resolve|Connection refused|Network error' "$errf" 2>/dev/null; then
+    if [[ $HPC_BACKEND == putty ]]; then
+      warn "not connected: open PuTTY, load the saved session '$HPC_TARGET', log in, and keep that window open (it needs 'Share SSH connections if possible' ticked). Do not retry in a loop."
+    else
+      warn "not connected: run 'ssh $HPC_TARGET' in a terminal, log in, and keep it open (needs ControlMaster in ~/.ssh/config, see docs/openssh-setup.md). Do not retry in a loop."
+    fi
+  fi
+}
+
+# remote_exec CMDSTRING  (stdin passed through)
+remote_exec() {
+  local errf rc
+  errf=$(mktemp "$TMP_BASE/hpc-err.XXXXXX")
+  if [[ $HPC_BACKEND == putty ]]; then
+    "$PLINK" -share -batch "$HPC_TARGET" "$1" 2>"$errf"; rc=$?
+  else
+    "$SSH" "${SSH_OPTS[@]}" "$HPC_TARGET" "$1" 2>"$errf"; rc=$?
+  fi
+  # plink prints this banner when it has to authenticate; drop it, keep everything else
+  grep -v '^Keyboard-interactive authentication prompts from server:$' "$errf" >&2
+  [[ $rc -ne 0 ]] && auth_hint "$errf"
+  rm -f "$errf"
+  return $rc
+}
+
+copy_files() { # put|get, recursive(0/1), src, dst (already mapped)
+  local mode=$1 rec=$2 src=$3 dst=$4 errf rc
+  errf=$(mktemp "$TMP_BASE/hpc-err.XXXXXX")
+  local r=(); [[ $rec == 1 ]] && r=(-r)
+  if [[ $HPC_BACKEND == putty ]]; then
+    "$PSCP" -share -batch -q "${r[@]}" "$src" "$dst" 2>"$errf"; rc=$?
+  else
+    "$SCP" "${SSH_OPTS[@]}" -q "${r[@]}" "$src" "$dst" 2>"$errf"; rc=$?
+  fi
+  grep -v '^Keyboard-interactive authentication prompts from server:$' "$errf" >&2
+  [[ $rc -ne 0 ]] && auth_hint "$errf"
+  rm -f "$errf"
+  return $rc
+}
+
+# ---------------------------------------------------------------- commands
+cmd_clusters() {
+  local c
+  for c in $(list_clusters); do
+    if [[ $c == "${CLUSTER:-}" ]]; then echo "* $c"; else echo "  $c"; fi
+  done
+  [[ -n $(list_clusters) ]] || echo "(none configured in $CONF_DIR)"
+}
+
+cmd_config() {
+  require_cluster
+  echo "cluster:        $CLUSTER"
+  echo "config folder:  $CONF_DIR"
+  echo "project file:   ${PROJECT_FILE:-(none)}"
+  local k
+  for k in $(compgen -v HPC_ | sort); do
+    [[ $k == HPC_VERSION || $k == HPC_PROJ_DIR ]] && continue
+    printf '%-20s= %-50s %s\n' "$k" "${!k}" "${SOURCES[$k]:+[${SOURCES[$k]##*/}]}"
+  done
+  echo "HPC_PROJ_DIR (derived) = ${HPC_PROJ_DIR:-(set HPC_PROJECT in .hpc.env)}"
+  [[ -n ${HPC_PROFILE:-} ]] && echo "profile file: $SKILL_DIR/clusters/$HPC_PROFILE.md"
+  return 0
+}
+
+cmd_save() {
+  [[ $# -ge 1 ]] || die "usage: hpc save CLUSTER KEY=VALUE... | --project KEY=VALUE... | --default CLUSTER"
+  case $1 in
+    --project)
+      shift; local f=${PROJECT_FILE:-$PWD/.hpc.env}
+      save_kv "$f" "$@"
+      if git -C "$(dirname "$f")" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+         ! git -C "$(dirname "$f")" check-ignore -q "$f"; then
+        warn "tip: add .hpc.env to .gitignore if you do not want to share these settings"
+      fi ;;
+    --default)
+      [[ $# -eq 2 ]] || die "usage: hpc save --default CLUSTER"
+      save_kv "$CONF_DIR/config.env" "HPC_DEFAULT_CLUSTER=$2" ;;
+    *)
+      local name=$1; shift
+      [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "cluster name: letters, digits, . _ - only"
+      [[ $name == config ]] && die "'config' is reserved"
+      [[ $# -ge 1 ]] || die "nothing to save"
+      save_kv "$CONF_DIR/$name.env" "$@" ;;
+  esac
+}
+
+cmd_check() {
+  require_cluster; setup_transport
+  local out
+  out=$(remote_exec 'echo "$(hostname) $(whoami) $(uname -m)"') || exit 2
+  read -r h u a <<<"$out"
+  echo "connected: $CLUSTER -> $h as $u ($a)"
+  if [[ -n ${HPC_USER:-} && $u != "$HPC_USER" ]]; then warn "logged in as '$u' but HPC_USER is '$HPC_USER'"; fi
+}
+
+cmd_run() {
+  require_cluster; setup_transport
+  if [[ $# -eq 0 || ( $# -eq 1 && $1 == - ) ]]; then
+    [[ -t 0 ]] && die "no command and no script on stdin"
+    { remote_prefix; printf '\n'; cat; } | remote_exec 'bash -s'
+  else
+    remote_exec "$(remote_prefix)$*"
+  fi
+}
+
+cmd_put() {
+  require_cluster; setup_transport
+  local rec=0; [[ ${1:-} == -r ]] && { rec=1; shift; }
+  [[ $# -eq 2 ]] || die "usage: hpc put [-r] LOCAL REMOTE"
+  [[ -e $1 ]] || die "no such local file: $1"
+  local dst; dst=$(rpath "$2")
+  # create the remote parent folder (pscp/scp do not); a trailing / means "into this folder"
+  local parent=${dst%/*}; [[ $dst == */ ]] && parent=${dst%/}
+  [[ -n $parent ]] && { remote_exec "mkdir -p $(squote "$parent")" || exit 2; }
+  copy_files put $rec "$(lpath "$1")" "$HPC_TARGET:$dst"
+}
+
+cmd_get() {
+  require_cluster; setup_transport
+  local rec=0; [[ ${1:-} == -r ]] && { rec=1; shift; }
+  [[ $# -eq 2 ]] || die "usage: hpc get [-r] REMOTE LOCAL"
+  local src="$HPC_TARGET:$(rpath "$1")" dst=$2
+  if [[ $rec == 1 ]]; then
+    copy_files get 1 "$src" "$(lpath "$dst")"
+  else
+    [[ -d $dst ]] && dst=${dst%/}/$(basename "$1")
+    copy_files get 0 "$src" "$(lpath "$dst.part")" && mv -f "$dst.part" "$dst" && echo "$dst"
+  fi
+}
+
+cmd_discover() {
+  require_cluster; setup_transport
+  [[ -r $SCRIPT_DIR/discover.sh ]] || die "missing $SCRIPT_DIR/discover.sh"
+  { remote_prefix; printf '\n'; cat "$SCRIPT_DIR/discover.sh"; } | remote_exec 'bash -s'
+}
+
+cmd_queue() {
+  require_cluster; setup_transport
+  remote_exec 'squeue -u "$USER" -o "%.10i %.36j %.9T %.10M %.10l %.6D %.24R"'
+}
+
+cmd_watch() {
+  require_cluster; setup_transport
+  [[ $# -ge 1 ]] || die "usage: hpc watch JOBNAME|ID[,ID...] [POLL_SECONDS]"
+  local what=$1 poll=${2:-120} sel
+  [[ $poll =~ ^[0-9]+$ ]] || die "poll seconds must be a number"
+  if [[ $what =~ ^[0-9,]+$ ]]; then sel="-j $what"; else sel="-n $(squote "$what")"; fi
+  local script="command -v squeue >/dev/null || { echo 'squeue not found on the login node' >&2; exit 99; }; while squeue -u \"\$USER\" -h $sel 2>/dev/null | grep -q .; do sleep $poll; done; echo \"jobs left the queue: \$(date)\""
+  local tries=0
+  local rc
+  while :; do
+    remote_exec "$script"; rc=$?
+    [[ $rc -eq 0 ]] && break
+    [[ $rc -eq 99 ]] && exit 1
+    tries=$((tries + 1))
+    warn "connection lost while watching (attempt $tries); retrying in ${poll}s - log in to the cluster again if this keeps failing"
+    sleep "$poll"
+  done
+}
+
+cmd_sync() {
+  require_cluster; setup_transport
+  local branch=${1:-$HPC_BRANCH}
+  [[ -n $HPC_PROJ_DIR ]] || die "set HPC_PROJECT first: hpc save --project HPC_CLUSTER=$CLUSTER HPC_PROJECT=<folder name>"
+  local top; top=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
+  git -C "$top" rev-parse --verify -q "$branch^{commit}" >/dev/null || die "no local branch '$branch'"
+  [[ -n $(git -C "$top" status --porcelain --untracked-files=no) ]] &&
+    warn "local uncommitted changes are NOT sent (only committed code on '$branch')"
+  local local_head; local_head=$(git -C "$top" rev-parse "$branch")
+  local bdir="$HPC_WORK_ROOT/.hpc-bundles" bname; bname="$(basename "$HPC_PROJ_DIR").bundle"
+  local state
+  state=$(remote_exec "$(remote_prefix)"'if [ -d "$HPC_PROJ_DIR/.git" ]; then
+      cd "$HPC_PROJ_DIR" && echo "HEAD $(git rev-parse HEAD)" && echo "DIRTY $(git status --porcelain --untracked-files=no | wc -l)"
+    elif [ -e "$HPC_PROJ_DIR" ]; then echo "NOTGIT"; else echo "NONE"; fi') || exit 2
+  local bundle; bundle=$(mktemp "$TMP_BASE/hpc-bundle.XXXXXX")
+  rm -f "$bundle"; bundle=$bundle.bundle
+  if [[ $state == NONE ]]; then
+    git -C "$top" bundle create -q "$bundle" "$branch" || die "git bundle failed"
+    remote_exec "mkdir -p $(squote "$bdir")" || exit 2
+    copy_files put 0 "$(lpath "$bundle")" "$HPC_TARGET:$bdir/$bname" || exit 2
+    remote_exec "$(remote_prefix)git clone -q -b $(squote "$branch") $(squote "$bdir/$bname") \"\$HPC_PROJ_DIR\" && cd \"\$HPC_PROJ_DIR\" && git log --oneline -1" || exit 2
+    echo "cloned into $HPC_PROJ_DIR"
+  elif [[ $state == NOTGIT ]]; then
+    die "$HPC_PROJ_DIR exists but is not a git repository: choose another HPC_PROJECT or move it"
+  else
+    local old dirty
+    old=$(sed -n 's/^HEAD //p' <<<"$state"); dirty=$(sed -n 's/^DIRTY //p' <<<"$state")
+    [[ ${dirty:-0} -ne 0 ]] && die "the cluster copy has $dirty modified file(s); do not edit on the cluster. Inspect: hpc run 'cd \$HPC_PROJ_DIR && git status' (restore with git checkout -- <file>)"
+    [[ $old == "$local_head" ]] && { echo "already up to date ($(git -C "$top" log --oneline -1 "$branch"))"; rm -f "$bundle"; return 0; }
+    git -C "$top" cat-file -e "$old^{commit}" 2>/dev/null || die "cluster is at $old, which the local repo does not have (fetch it, or send a full bundle by hand)"
+    git -C "$top" merge-base --is-ancestor "$old" "$branch" || die "cluster commit $old is not an ancestor of local '$branch' (history rewritten?): fix by hand"
+    git -C "$top" bundle create -q "$bundle" "$old..$branch" || die "git bundle failed"
+    remote_exec "mkdir -p $(squote "$bdir")" || exit 2
+    copy_files put 0 "$(lpath "$bundle")" "$HPC_TARGET:$bdir/$bname" || exit 2
+    remote_exec "$(remote_prefix)cd \"\$HPC_PROJ_DIR\" && git pull -q --ff-only $(squote "$bdir/$bname") $(squote "$branch") && git log --oneline -1" || exit 2
+  fi
+  rm -f "$bundle"
+}
+
+render_file() { # file, depth
+  local file=$1 depth=$2 line var val w inc drop
+  [[ $depth -le 3 ]] || die "render: includes nested too deep"
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    # "@@INCLUDE file@@" alone on a line: insert that template file (rendered too)
+    if [[ $line =~ ^@@INCLUDE[[:space:]]+([A-Za-z0-9._-]+)@@[[:space:]]*$ ]]; then
+      inc=$(dirname "$file")/${BASH_REMATCH[1]}
+      [[ -f $inc ]] || inc=$SKILL_DIR/templates/${BASH_REMATCH[1]}
+      [[ -f $inc ]] || die "render: include not found: ${BASH_REMATCH[1]}"
+      render_file "$inc" $((depth + 1))
+      continue
+    fi
+    # "#SBATCH @VAR@" alone on a line: one #SBATCH line per word, none if empty
+    if [[ $line =~ ^#SBATCH[[:space:]]+@(HPC_[A-Z0-9_]+)@[[:space:]]*$ ]]; then
+      var=${BASH_REMATCH[1]}; val=${!var-}
+      [[ -z ${!var+x} ]] && { warn "render: $var is not set"; RENDER_MISSING=1; }
+      # one line per option; a word not starting with - is the value of the option before it
+      local cur=""
+      set -f
+      for w in $val; do
+        if [[ $w == -* || -z $cur ]]; then [[ -n $cur ]] && printf '#SBATCH %s\n' "$cur"; cur=$w
+        else cur="$cur $w"; fi
+      done
+      set +f
+      [[ -n $cur ]] && printf '#SBATCH %s\n' "$cur"
+      continue
+    fi
+    drop=0
+    while [[ $line =~ @(HPC_[A-Z0-9_]+)@ ]]; do
+      var=${BASH_REMATCH[1]}
+      [[ -z ${!var+x} ]] && { warn "render: $var is not set"; RENDER_MISSING=1; }
+      val=${!var-}
+      [[ -z $val && $line == '#SBATCH'* ]] && drop=1
+      line=${line//@$var@/$val}
+    done
+    [[ $drop == 1 ]] && continue
+    printf '%s\n' "$line"
+  done < "$file"
+}
+
+cmd_render() {
+  require_cluster
+  [[ $# -ge 1 && $# -le 2 ]] || die "usage: hpc render TEMPLATE [OUT]"
+  local tpl=$1
+  [[ -f $tpl ]] || tpl=$SKILL_DIR/templates/$1
+  [[ -f $tpl ]] || tpl=$SKILL_DIR/templates/$1.sbatch
+  [[ -f $tpl ]] || die "template not found: $1 (see $SKILL_DIR/templates)"
+  RENDER_MISSING=0
+  if [[ -n ${2:-} ]]; then
+    [[ -e $2 ]] && die "$2 exists; not overwriting (remove it or pick another name)"
+    mkdir -p "$(dirname "$2")"
+    render_file "$tpl" 0 > "$2" || exit 1
+    echo "wrote $2" >&2
+  else
+    render_file "$tpl" 0
+  fi
+  [[ $RENDER_MISSING == 0 ]] || warn "some settings are not set: check the output, or add them with hpc save"
+}
+
+# ---------------------------------------------------------------- main
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -c|--cluster) [[ $# -ge 2 ]] || die "-c needs a cluster name"; CLUSTER_FLAG=$2; shift 2 ;;
+    -h|--help|help) usage; exit 0 ;;
+    --version) echo "hpc $HPC_VERSION"; exit 0 ;;
+    *) break ;;
+  esac
+done
+[[ $# -ge 1 ]] || { usage; exit 1; }
+resolve
+cmd=$1; shift
+case $cmd in
+  clusters) cmd_clusters ;;
+  config)   cmd_config ;;
+  save)     cmd_save "$@" ;;
+  check)    cmd_check ;;
+  run)      cmd_run "$@" ;;
+  put)      cmd_put "$@" ;;
+  get)      cmd_get "$@" ;;
+  discover) cmd_discover ;;
+  queue)    cmd_queue ;;
+  watch)    cmd_watch "$@" ;;
+  sync)     cmd_sync "$@" ;;
+  render)   cmd_render "$@" ;;
+  *) die "unknown command '$cmd' (hpc help)" ;;
+esac

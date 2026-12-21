@@ -1,0 +1,10 @@
+{
+  "name": "hpc",
+  "version": "0.1.0",
+  "description": "Work on Slurm HPC clusters from Claude Code: guided setup, venvs and modules, job templates, submitting and watching jobs, git-bundle code sync, pulling results. Profiles for Arrhenius (NAISS) and Kebnekaise (HPC2N).",
+  "author": { "name": "usmanialihassan92" },
+  "homepage": "https://github.com/usmanialihassan92/hpc-slurm-skill",
+  "repository": "https://github.com/usmanialihassan92/hpc-slurm-skill",
+  "license": "MIT",
+  "keywords": ["hpc", "slurm", "cluster", "sbatch", "gpu", "putty", "plink", "ssh", "naiss", "hpc2n"]
+}

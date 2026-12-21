@@ -1,0 +1,3 @@
+# Scripts and job files run on Linux: always LF
+* text=auto eol=lf
+*.png binary

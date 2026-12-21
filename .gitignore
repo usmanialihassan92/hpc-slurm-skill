@@ -1,0 +1,5 @@
+# personal settings never belong in this repository
+.hpc.env
+*.env
+!config.example.env
+.DS_Store

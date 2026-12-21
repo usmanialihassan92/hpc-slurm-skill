@@ -1,0 +1,14 @@
+{
+  "name": "hpc-slurm-skill",
+  "description": "Agent skill for working on Slurm HPC clusters over a shared SSH/PuTTY login",
+  "owner": { "name": "usmanialihassan92" },
+  "plugins": [
+    {
+      "name": "hpc",
+      "source": "./",
+      "description": "Set up, submit, monitor and sync work on Slurm HPC clusters (PuTTY on Windows, OpenSSH on macOS/Linux)",
+      "category": "development",
+      "tags": ["hpc", "slurm", "cluster", "gpu", "putty", "ssh"]
+    }
+  ]
+}
