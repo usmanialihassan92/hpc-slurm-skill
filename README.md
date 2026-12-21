@@ -17,7 +17,7 @@ agent › ✔ connected to arrhenius as <you>
 
 ## Features
 
-| | |
+| Feature | What it does |
 |---|---|
 | 🧭 **Guided setup** | You enter 3 things; it finds your accounts, partitions, GPUs, modules and work folder itself |
 | 🚀 **Jobs** | Ready-made job templates, shortest-first submission, cost shown before it spends allocation |
@@ -75,8 +75,8 @@ After setup, just ask in plain words:
 
 | Cluster | Site | GPUs |
 |---|---|---|
-| [Arrhenius](skills/hpc/clusters/arrhenius.md) | NAISS 🇸🇪 | GH200 (aarch64) |
-| [Kebnekaise](skills/hpc/clusters/kebnekaise.md) | HPC2N 🇸🇪 | V100 · A100 · L40s · H100 |
+| [Arrhenius](skills/hpc/clusters/arrhenius.md) | NAISS, Sweden | GH200 (aarch64) |
+| [Kebnekaise](skills/hpc/clusters/kebnekaise.md) | HPC2N, Sweden | V100 · A100 · L40s · H100 |
 | *any Slurm cluster* | | auto-discovered: [add a profile](CONTRIBUTING.md) |
 
 <details>
